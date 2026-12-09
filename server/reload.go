@@ -1714,6 +1714,10 @@ func checkReloadOptions(s *Server, curOpts, newOpts *Options) ([]option, error) 
 	newOpts.CustomClientAuthentication = curOpts.CustomClientAuthentication
 	newOpts.CustomRouterAuthentication = curOpts.CustomRouterAuthentication
 
+	if err := reconcileDirAccResolver(curOpts, newOpts); err != nil {
+		return nil, err
+	}
+
 	// Do the validation before checking for differences. We need to ensure
 	// that the new options are valid. Note that there are possible side
 	// effects of calling validateOptions(), in that some default values
@@ -3166,5 +3170,66 @@ func checkConfigsEqual(c1, c2 any, ignoreFields []string) error {
 			return fmt.Errorf("field %q: old=%v, new=%v", field.Name, oldValue, newValue)
 		}
 	}
+	return nil
+}
+
+// dirAccResolverConfig holds the settings a directory based account
+// resolver was created with. None of them can change after creation.
+type dirAccResolverConfig struct {
+	cache        bool
+	dir          string
+	shard        bool
+	deleteType   deleteType
+	limit        int64
+	ttl          time.Duration
+	syncInterval time.Duration
+	fetchTimeout time.Duration
+}
+
+// getDirAccResolverConfig returns the settings of a FULL or CACHE resolver,
+// and false for any other resolver type.
+func getDirAccResolverConfig(ar AccountResolver) (dirAccResolverConfig, bool) {
+	var dr *DirAccResolver
+	var cfg dirAccResolverConfig
+	switch r := ar.(type) {
+	case *CacheDirAccResolver:
+		dr = &r.DirAccResolver
+		cfg.cache, cfg.ttl = true, r.ttl
+	case *DirAccResolver:
+		dr = r
+	default:
+		return cfg, false
+	}
+	dr.Lock()
+	defer dr.Unlock()
+	cfg.dir, cfg.shard, cfg.deleteType = dr.directory, dr.shard, dr.deleteType
+	if dr.expiration != nil {
+		cfg.limit = dr.expiration.limit
+	}
+	cfg.syncInterval, cfg.fetchTimeout = dr.syncInterval, dr.fetchTimeout
+	return cfg, true
+}
+
+// Parsing a config with a FULL or CACHE resolver creates a new resolver.
+// Unlike the MEM and URL resolvers, it can not simply replace the running
+// one: it would never be started (so it can't fetch accounts from other
+// servers) and the running one would never be closed.
+// If the settings are the same, keep the running resolver. Otherwise,
+// reject the reload. Either way, close the resolver that was just created.
+func reconcileDirAccResolver(curOpts, newOpts *Options) error {
+	cur, nr := curOpts.AccountResolver, newOpts.AccountResolver
+	if cur == nil || nr == nil || cur == nr {
+		return nil
+	}
+	curCfg, curIsDir := getDirAccResolverConfig(cur)
+	newCfg, newIsDir := getDirAccResolverConfig(nr)
+	if !curIsDir && !newIsDir {
+		return nil
+	}
+	nr.Close()
+	if !curIsDir || !newIsDir || curCfg != newCfg {
+		return fmt.Errorf("%w for changing the account resolver settings", ErrConfigReloadNotSupported)
+	}
+	newOpts.AccountResolver = cur
 	return nil
 }

@@ -8401,3 +8401,46 @@ func TestConfigReloadFeatureFlagsLogging(t *testing.T) {
 	checkNoticeContains(t, l, "Reloaded: feature_flags js_ack_fc_v2 = false")
 	checkNoticeContains(t, l, "Reloaded: feature_flags, unsupported: js_ack_fc_v3")
 }
+
+// A FULL or CACHE resolver parsed during a reload used to replace the running
+// one without being started, and the running one was never closed.
+func TestConfigReloadDirAccResolverKeepsRunningResolver(t *testing.T) {
+	for _, tc := range []struct {
+		typ     string
+		changes []string
+	}{
+		{"cache", []string{`type: cache, ttl: "2h"`, "type: full", "type: mem"}},
+		{"full", []string{`type: full, interval: "3m"`, "type: cache", "type: mem"}},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			skp, _ := nkeys.CreateAccount()
+			spub, _ := skp.PublicKey()
+			dir := t.TempDir()
+			tmpl := `
+				listen: 127.0.0.1:-1
+				operator: %s
+				system_account: %s
+				resolver: { %s, dir: '%s' }
+			`
+			conf := createConfFile(t, []byte(fmt.Sprintf(tmpl, ojwt, spub, "type: "+tc.typ, dir)))
+			s, _ := RunServerWithConfig(conf)
+			defer s.Shutdown()
+
+			// Same settings, so the running (started) resolver is kept.
+			running := s.AccountResolver()
+			for range 5 {
+				require_NoError(t, s.Reload())
+			}
+			require_True(t, s.AccountResolver() == running)
+
+			// Changed settings require a restart.
+			for _, res := range tc.changes {
+				changeCurrentConfigContentWithNewContent(t, conf, []byte(fmt.Sprintf(tmpl, ojwt, spub, res, dir)))
+				err := s.Reload()
+				require_Error(t, err)
+				require_True(t, errors.Is(err, ErrConfigReloadNotSupported))
+				require_True(t, s.AccountResolver() == running)
+			}
+		})
+	}
+}
